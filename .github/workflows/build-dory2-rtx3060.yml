@@ -1,0 +1,111 @@
+name: Build Dory 2.0 llama.cpp (RTX 3060 Win CUDA 12.4)
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-dory2-rtx3060.yml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit o rama en shan18/llama.cpp"
+        required: true
+        default: "c7a2009584dce855eb7dece379010e89f1ceb521"
+      cuda_arch:
+        description: "Arquitectura CUDA (86-real para RTX 3060 Ampere)"
+        required: true
+        default: "86-real"
+
+permissions:
+  contents: read
+
+jobs:
+  build-win-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Enable Git long paths on Windows
+        run: git config --global core.longpaths true
+
+      - name: Checkout shan18/llama.cpp (Dory 2.0)
+        uses: actions/checkout@v4
+        with:
+          repository: shan18/llama.cpp
+          ref: ${{ inputs.ref || 'c7a2009584dce855eb7dece379010e89f1ceb521' }}
+          persist-credentials: false
+
+      - name: Install CUDA Toolkit 12.4 (official llama.cpp action)
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "12.4"
+          cuda_arch: "x64"
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Configure and Build (RTX 3060 sm_86 + AVX2)
+        shell: cmd
+        env:
+          HF_UI_VERSION: b12110
+          CUDA_ARCH: ${{ inputs.cuda_arch || '86-real' }}
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_AVX2=ON ^
+            -DGGML_FMA=ON ^
+            -DGGML_F16C=ON ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCH%" ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DLLAMA_USE_PREBUILT_UI=ON ^
+            -DLLAMA_CURL=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target llama-server
+
+      - name: Package portable RTX 3060 ZIP
+        shell: pwsh
+        run: |
+          $dist = ".\dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item ".\build\bin\Release\*.exe" $dist -Force
+          Copy-Item ".\build\bin\Release\*.dll" $dist -Force
+
+          # Incluir DLLs de CUDA 12.4 runtime
+          foreach ($sub in @("bin", "bin\x64", "lib")) {
+            $src = Join-Path $env:CUDA_PATH $sub
+            if (Test-Path $src) {
+              Get-ChildItem $src -Include "cudart64_*.dll","cublas64_*.dll","cublasLt64_*.dll" -File -ErrorAction SilentlyContinue |
+                Copy-Item -Destination $dist -Force
+            }
+          }
+
+          # Incluir redistributables VC++ por si faltan en Windows
+          $redist = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC\*\x64"
+          foreach ($name in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")) {
+            $dll = Get-ChildItem "$redist\*\$name" -File -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($dll) { Copy-Item $dll.FullName -Destination $dist -Force }
+          }
+
+          # Descargar y parchear chat_template.jinja para el parser Jinja de llama.cpp
+          $tpl = (Invoke-WebRequest -UseBasicParsing -Uri 'https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/raw/main/chat_template.jinja').Content
+          $old = '{%- set args_value = args_value | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}'
+          $new = '{%- set args_value = args_value | string if args_value is string else args_value | tojson | safe %}'
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $dist) "dory_chat_template.jinja"), $tpl.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
+
+          Get-ChildItem $dist | Sort-Object Name | Format-Table Name, Length -AutoSize
+          7z a -tzip "llama-dory2-rtx3060-win-cuda12.4.zip" "$dist\*"
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-dory2-rtx3060-win-cuda12.4
+          path: llama-dory2-rtx3060-win-cuda12.4.zip
+          retention-days: 30
